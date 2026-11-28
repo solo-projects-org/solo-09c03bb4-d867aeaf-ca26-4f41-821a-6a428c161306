@@ -1,6 +1,8 @@
 """Flask 路由：任务列表、校对页、建任务、换表、裁决、金标下载。"""
 from __future__ import annotations
 
+import sqlite3
+
 from flask import (
     Blueprint,
     Response,
@@ -38,6 +40,12 @@ def index():
     info = []
     for job in jobs:
         slices = models.build_view(conn, job)
+        # 旧库尚未准备导出缓存时不擅自写库，按当前视图给出金标可用性
+        ready = (
+            models.gold_availability(conn, job)
+            if models.gold_cache_current(job)
+            else models.gold_ready(slices)
+        )
         info.append(
             {
                 "row": job,
@@ -48,7 +56,7 @@ def index():
                 "pending_conflict": sum(
                     s["state"] == models.CONFLICT and s["result"] is None for s in slices
                 ),
-                "ready": models.gold_ready(slices),
+                "ready": ready,
             }
         )
     return render_template("index.html", jobs=info)
@@ -84,6 +92,13 @@ def job_detail(job_id: int):
         job = models.get_job(conn, job_id)
     except models.ValidationError:
         abort(404)
+    # 旧库首次打开时，为当前版本准备一次导出数据；失败则按写入前状态展示
+    try:
+        job = models.ensure_gold_cache(conn, job)
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        job = models.get_job(conn, job_id)
     slices = models.build_view(conn, job)
     voided = conn.execute(
         "SELECT * FROM adjudication WHERE job_id = ? AND active = 0 ORDER BY id",
@@ -97,7 +112,8 @@ def job_detail(job_id: int):
         "pending": sum(
             s["state"] == models.CONFLICT and s["result"] is None for s in slices
         ),
-        "ready": models.gold_ready(slices),
+        # 就绪以已提交的导出缓存为准：版本对应当前表且连续段铺满全段
+        "ready": models.gold_availability(conn, job),
     }
     return render_template(
         "job.html",
@@ -160,10 +176,9 @@ def adjudicate(job_id: int):
 def gold_download(job_id: int):
     conn = get_db()
     try:
-        job = models.get_job(conn, job_id)
-        slices = models.build_view(conn, job)
-        body = models.gold_csv(slices)
+        job, body = models.gold_csv_for_job(conn, job_id)
     except models.ValidationError as exc:
+        conn.rollback()
         flash(str(exc), "error")
         return redirect(url_for("main.job_detail", job_id=job_id))
     filename = f"gold_job{job_id}_v{job['version_a']}-{job['version_b']}.csv"

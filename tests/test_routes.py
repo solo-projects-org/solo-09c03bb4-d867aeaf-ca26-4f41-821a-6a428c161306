@@ -154,3 +154,77 @@ class RouteFlowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GoldDownloadCacheFlowTests(unittest.TestCase):
+    """下载走已提交的连续段缓存；换表后旧链接立即失效。"""
+
+    def setUp(self):
+        self.db_path = tempfile.mktemp(suffix=".sqlite3")
+        self.app = create_app(self.db_path)
+        self.client = self.app.test_client()
+
+    def _create(self, a=A_V1, b=B_V1, duration=10000):
+        return self.client.post(
+            "/jobs/new",
+            data={
+                "name": "cache-test",
+                "duration_ms": str(duration),
+                "csv_a": csv_upload(a),
+                "csv_b": csv_upload(b),
+            },
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+
+    def test_download_after_last_adjudication_without_rebuilding(self):
+        a = "start_ms,end_ms,label\n0,50,有人声\n50,100,无人声\n"
+        b = "start_ms,end_ms,label\n0,30,有人声\n30,50,无人声\n50,100,无人声\n"
+        self._create(a=a, b=b, duration=100)
+        resp = self.client.post(
+            "/jobs/1/adjudicate",
+            data={"start_ms": "30", "end_ms": "50", "label": "有人声",
+                  "version_a": "1", "version_b": "1"},
+            follow_redirects=True,
+        )
+        self.assertIn("下载金标 CSV", resp.get_data(as_text=True))
+        gold = self.client.get("/jobs/1/gold.csv")
+        self.assertEqual(gold.status_code, 200)
+        text = gold.get_data(as_text=True)
+        self.assertIn("0,50,有人声", text)
+        self.assertIn("50,100,无人声", text)
+
+    def test_old_link_rejected_after_replace_creates_gaps(self):
+        a = "start_ms,end_ms,label\n0,100,有人声\n"
+        b = "start_ms,end_ms,label\n0,100,有人声\n"
+        self._create(a=a, b=b, duration=100)
+        self.assertEqual(self.client.get("/jobs/1/gold.csv").status_code, 200)
+        # 换 A 表，只覆盖前一半 -> 出现缺标，旧下载必须被拒
+        resp = self.client.post(
+            "/jobs/1/replace",
+            data={"annotator": "A", "version_a": "1", "version_b": "1",
+                  "csv_new": csv_upload("start_ms,end_ms,label\n0,50,有人声\n")},
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        self.assertIn("已更新", resp.get_data(as_text=True))
+        self.assertEqual(self.client.get("/jobs/1/gold.csv").status_code, 302)
+        page = self.client.get("/jobs/1").get_data(as_text=True)
+        self.assertNotIn("下载金标 CSV", page)
+
+    def test_download_does_not_touch_adjudication(self):
+        a = "start_ms,end_ms,label\n0,100,有人声\n"
+        b = "start_ms,end_ms,label\n0,100,有人声\n"
+        self._create(a=a, b=b, duration=100)
+        with self.app.app_context():
+            from app.db import get_db
+            before = get_db().execute(
+                "SELECT COUNT(*) c FROM adjudication"
+            ).fetchone()["c"]
+        self.assertEqual(self.client.get("/jobs/1/gold.csv").status_code, 200)
+        with self.app.app_context():
+            from app.db import get_db
+            after = get_db().execute(
+                "SELECT COUNT(*) c FROM adjudication"
+            ).fetchone()["c"]
+        self.assertEqual(before, after)

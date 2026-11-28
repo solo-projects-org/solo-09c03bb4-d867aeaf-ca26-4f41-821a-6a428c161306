@@ -4,7 +4,8 @@
 set -euo pipefail
 BASE="${BASE:-http://127.0.0.1:5000}"
 JAR="$(mktemp -d)/cj.txt"
-trap 'rm -rf "$(dirname "$JAR")"' EXIT
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$(dirname "$JAR")" "$TMP_DIR"' EXIT
 curl_s() { curl -s -c "$JAR" -b "$JAR" "$@"; }
 
 echo "== 创建任务（samples 下的两张 v1 表，10000ms）"
@@ -37,4 +38,46 @@ PY
 
 echo "== 金标在存在缺标时应被拒（302）"
 curl_s -o /dev/null -w "gold http=%{http_code} (期望 302)\n" "$BASE/jobs/1/gold.csv"
+
+echo "== 两侧补全到全段覆盖，只剩两处分歧待裁"
+cat > "$TMP_DIR/a_full.csv" <<'CSV'
+start_ms,end_ms,label
+0,2000,有人声
+2000,3000,无人声
+3000,4000,有人声
+4000,6000,有人声
+6000,9000,无人声
+9000,10000,无人声
+CSV
+cat > "$TMP_DIR/b_full.csv" <<'CSV'
+start_ms,end_ms,label
+0,2000,有人声
+2000,4000,有人声
+4000,6000,有人声
+6000,8000,无人声
+8000,9000,有人声
+9000,10000,无人声
+CSV
+curl_s -X POST "$BASE/jobs/1/replace" \
+  -F "annotator=B" -F "version_a=2" -F "version_b=1" \
+  -F "csv_new=@$TMP_DIR/b_full.csv;type=text/csv" -o /dev/null -w "replace_b http=%{http_code}\n"
+curl_s -X POST "$BASE/jobs/1/replace" \
+  -F "annotator=A" -F "version_a=2" -F "version_b=2" \
+  -F "csv_new=@$TMP_DIR/a_full.csv;type=text/csv" -o /dev/null -w "replace_a_full http=%{http_code}\n"
+curl_s -o /dev/null -w "gold before last adj=%{http_code} (期望 302)\n" "$BASE/jobs/1/gold.csv"
+curl_s -X POST "$BASE/jobs/1/adjudicate" \
+  -d "start_ms=2000&end_ms=3000&label=silence&version_a=3&version_b=2" -o /dev/null
+curl_s -o /dev/null -w "gold with one pending=%{http_code} (期望 302)\n" "$BASE/jobs/1/gold.csv"
+curl_s -X POST "$BASE/jobs/1/adjudicate" \
+  -d "start_ms=8000&end_ms=9000&label=voice&version_a=3&version_b=2" -o /dev/null
+curl_s "$BASE/jobs/1/gold.csv" -o /dev/null -w "gold after all adj=%{http_code} (期望 200)\n"
+echo "== 下载内容（应与页面展示的金标一致）"
+curl_s "$BASE/jobs/1/gold.csv"
+
+echo "== 换表制造缺标后，旧下载链接应再次被拒（302）"
+curl_s -X POST "$BASE/jobs/1/replace" \
+  -F "annotator=A" -F "version_a=3" -F "version_b=2" \
+  -F "csv_new=@samples/a_v1.csv;type=text/csv" -o /dev/null -w "replace_a http=%{http_code}\n"
+curl_s -o /dev/null -w "gold after gap=%{http_code} (期望 302)\n" "$BASE/jobs/1/gold.csv"
+
 echo "完成。打开 $BASE/jobs/1 可继续在网页上操作。"

@@ -343,3 +343,228 @@ class AdjudicationAndReplacementTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GoldCacheTests(unittest.TestCase):
+    """下载链路直接读已合并的连续段；裁决只改动受影响区间。"""
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def tearDown(self):
+        self.conn.close()
+
+    def _full_job(self):
+        # 两侧全段覆盖：0-30 一致有人声；30-50 分歧；50-100 一致无人声
+        a = [(0, 50, models.VOICE), (50, 100, models.SILENCE)]
+        b = [(0, 30, models.VOICE), (30, 50, models.SILENCE), (50, 100, models.SILENCE)]
+        job_id = models.create_job(self.conn, "g", 100, a, b)
+        self.conn.commit()
+        return job_id
+
+    def _segments(self, job_id):
+        job = models.get_job(self.conn, job_id)
+        return [
+            (r["start_ms"], r["end_ms"], r["label"])
+            for r in self.conn.execute(
+                "SELECT * FROM gold_segment WHERE job_id=? AND version_a=? AND version_b=?"
+                " ORDER BY start_ms",
+                (job_id, job["version_a"], job["version_b"]),
+            )
+        ]
+
+    def test_cache_is_built_at_create_and_download_reads_it(self):
+        job_id = self._full_job()
+        job = models.get_job(self.conn, job_id)
+        self.assertTrue(models.gold_cache_current(job))
+        self.assertFalse(models.gold_availability(self.conn, job))
+        # 未裁前无缓存内容可下发，但不允许下载
+        with self.assertRaises(models.ValidationError):
+            models.gold_csv_for_job(self.conn, job_id)
+        # 下载就绪判定不再重算时间轴
+        original = models.build_view
+        models.build_view = lambda *a, **k: (_ for _ in ()).throw(AssertionError("rebuild"))
+        try:
+            models.adjudicate(self.conn, job_id, 30, 50, models.SILENCE, 1, 1)
+            self.conn.commit()
+            job, body = models.gold_csv_for_job(self.conn, job_id)
+        finally:
+            models.build_view = original
+        self.assertTrue(models.gold_availability(self.conn, job))
+        self.assertIn("0,30,有人声", body)
+        self.assertIn("30,100,无人声", body)
+        self.assertEqual(
+            self._segments(job_id),
+            [(0, 30, models.VOICE), (30, 100, models.SILENCE)],
+        )
+
+    def test_adjudication_only_rewrites_affected_segments(self):
+        # 三段确定标签，中间 40-60 是分歧
+        a = [(0, 100, models.VOICE)]
+        b = [(0, 40, models.VOICE), (40, 60, models.SILENCE), (60, 100, models.VOICE)]
+        job_id = models.create_job(self.conn, "g", 100, a, b)
+        self.conn.commit()
+        self.assertEqual(
+            self._segments(job_id), [(0, 40, models.VOICE), (60, 100, models.VOICE)]
+        )
+        models.adjudicate(self.conn, job_id, 40, 60, models.SILENCE, 1, 1)
+        self.conn.commit()
+        self.assertEqual(
+            self._segments(job_id),
+            [(0, 40, models.VOICE), (40, 60, models.SILENCE), (60, 100, models.VOICE)],
+        )
+        # 改判为相同标签 -> 两侧合并成一段
+        models.adjudicate(self.conn, job_id, 40, 60, models.VOICE, 1, 1)
+        self.conn.commit()
+        self.assertEqual(self._segments(job_id), [(0, 100, models.VOICE)])
+        job, body = models.gold_csv_for_job(self.conn, job_id)
+        self.assertIn("0,100,有人声", body)
+
+    def test_rejudging_long_segment_splits_into_pieces(self):
+        # 两侧在 0-20 / 80-100 一致有人声，20-80 是分歧
+        a = [(0, 100, models.VOICE)]
+        b = [(0, 20, models.VOICE), (20, 80, models.SILENCE),
+             (80, 100, models.VOICE)]
+        job_id = models.create_job(self.conn, "g", 100, a, b)
+        self.conn.commit()
+        # 裁成有人声后与两侧合并成一整段 0-100
+        models.adjudicate(self.conn, job_id, 20, 80, models.VOICE, 1, 1)
+        self.conn.commit()
+        self.assertEqual(self._segments(job_id), [(0, 100, models.VOICE)])
+        # 改判成无人声：长段被切开，分段输出
+        models.adjudicate(self.conn, job_id, 20, 80, models.SILENCE, 1, 1)
+        self.conn.commit()
+        self.assertEqual(
+            self._segments(job_id),
+            [(0, 20, models.VOICE), (20, 80, models.SILENCE), (80, 100, models.VOICE)],
+        )
+        _job, body = models.gold_csv_for_job(self.conn, job_id)
+        self.assertIn("20,80,无人声", body)
+
+    def test_replace_rebuilds_full_and_marks_not_ready(self):
+        a = [(0, 100, models.VOICE)]
+        b = [(0, 50, models.VOICE), (50, 100, models.VOICE)]
+        job_id = models.create_job(self.conn, "g", 100, a, b)
+        self.conn.commit()
+        job, body = models.gold_csv_for_job(self.conn, job_id)
+        self.assertIn("0,100,有人声", body)
+        # 换表制造缺标 -> 旧下载链接必须被拒绝
+        models.replace_table(self.conn, job_id, "A", [(0, 50, models.VOICE)], 1, 1)
+        self.conn.commit()
+        with self.assertRaises(models.ValidationError):
+            models.gold_csv_for_job(self.conn, job_id)
+        job = models.get_job(self.conn, job_id)
+        self.assertEqual((job["version_a"], job["gold_version_a"]), (2, 2))
+        self.assertFalse(models.gold_availability(self.conn, job))
+
+    def test_stale_gold_cache_marker_rejects_old_download(self):
+        a = [(0, 100, models.VOICE)]
+        b = [(0, 100, models.VOICE)]
+        job_id = models.create_job(self.conn, "g", 100, a, b)
+        self.conn.commit()
+        # 模拟版本已换而缓存未跟着更新（例如写入失败留下的旧标记）
+        self.conn.execute(
+            "INSERT INTO annotation (job_id, annotator, version, start_ms, end_ms, label)"
+            " VALUES (?, 'A', 2, 0, 100, 'voice')",
+            (job_id,),
+        )
+        self.conn.execute("UPDATE job SET version_a = 2 WHERE id = ?", (job_id,))
+        self.conn.commit()
+        job = models.get_job(self.conn, job_id)
+        self.assertFalse(models.gold_cache_current(job))
+        # 旧缓存不能当作当前版本的导出数据；补建后按当前版本供数
+        _job, body = models.gold_csv_for_job(self.conn, job_id)
+        self.assertIn("0,100,有人声", body)
+        self.assertTrue(models.gold_cache_current(models.get_job(self.conn, job_id)))
+
+    def test_legacy_db_without_cache_is_prepared_on_first_download(self):
+        a = [(0, 100, models.VOICE)]
+        b = [(0, 100, models.VOICE)]
+        job_id = models.create_job(self.conn, "g", 100, a, b)
+        # 清掉缓存，模拟升级前已存在的库
+        self.conn.execute("DELETE FROM gold_segment")
+        self.conn.execute(
+            "UPDATE job SET gold_version_a = NULL, gold_version_b = NULL WHERE id = ?",
+            (job_id,),
+        )
+        self.conn.commit()
+        job, body = models.gold_csv_for_job(self.conn, job_id)
+        self.assertIn("0,100,有人声", body)
+        self.assertTrue(models.gold_cache_current(models.get_job(self.conn, job_id)))
+
+    def test_cache_write_failure_still_serves_pre_write_state(self):
+        a = [(0, 100, models.VOICE)]
+        b = [(0, 100, models.VOICE)]
+        job_id = models.create_job(self.conn, "g", 100, a, b)
+        self.conn.execute("DELETE FROM gold_segment")
+        self.conn.execute(
+            "UPDATE job SET gold_version_a = NULL, gold_version_b = NULL WHERE id = ?",
+            (job_id,),
+        )
+        self.conn.commit()
+
+        original = models._store_gold_full
+        models._store_gold_full = lambda *a, **k: (_ for _ in ()).throw(
+            sqlite3.OperationalError("disk I/O error")
+        )
+        try:
+            _job, body = models.gold_csv_for_job(self.conn, job_id)
+        finally:
+            models._store_gold_full = original
+        self.assertIn("0,100,有人声", body)
+        # 缓存未写成，版本标记仍是写入前状态
+        job = models.get_job(self.conn, job_id)
+        self.assertIsNone(job["gold_version_a"])
+
+    def test_adjudicating_last_pending_makes_gold_available_without_prior_export(self):
+        a = [(0, 50, models.VOICE), (50, 100, models.SILENCE)]
+        b = [(0, 30, models.VOICE), (30, 100, models.SILENCE)]
+        job_id = models.create_job(self.conn, "g", 100, a, b)
+        # 模拟从未准备过导出数据
+        self.conn.execute("DELETE FROM gold_segment")
+        self.conn.execute(
+            "UPDATE job SET gold_version_a = NULL, gold_version_b = NULL WHERE id = ?",
+            (job_id,),
+        )
+        self.conn.commit()
+        models.adjudicate(self.conn, job_id, 30, 50, models.VOICE, 1, 1)
+        self.conn.commit()
+        job, body = models.gold_csv_for_job(self.conn, job_id)
+        self.assertTrue(models.gold_cache_current(job))
+        self.assertIn("0,50,有人声", body)
+        self.assertIn("50,100,无人声", body)
+
+
+class KeptRulingSpanningSlicesTests(unittest.TestCase):
+    """换表保留的裁决可恰好覆盖多个相邻切片：视图与缓存都要按覆盖采用。"""
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_kept_ruling_covering_several_slices_is_used(self):
+        # A 全段有人声；B 0-60 无人声、60-100 有人声 -> 0-60 分歧
+        a = [(0, 100, models.VOICE)]
+        b = [(0, 60, models.SILENCE), (60, 100, models.VOICE)]
+        job_id = models.create_job(self.conn, "k", 100, a, b)
+        self.conn.commit()
+        models.adjudicate(self.conn, job_id, 0, 60, models.VOICE, 1, 1)
+        self.conn.commit()
+        # 换 A 表：0-30 voice、30-60 voice（切成两个切片，但原判依据不变）
+        new_a = [(0, 30, models.VOICE), (30, 100, models.VOICE)]
+        models.replace_table(self.conn, job_id, "A", new_a, 1, 1)
+        self.conn.commit()
+        job = models.get_job(self.conn, job_id)
+        # 保留的裁决合并为 0-60 一段，覆盖两个新切片
+        self.assertEqual(
+            active_adj(self.conn, job_id),
+            [(0, 60, models.VOICE, models.VOICE, models.SILENCE)],
+        )
+        slices = models.build_view(self.conn, job)
+        for sl in slices:
+            self.assertIsNotNone(sl["result"], sl)
+        self.assertTrue(models.gold_availability(self.conn, job))
+        _job, body = models.gold_csv_for_job(self.conn, job_id)
+        self.assertIn("0,100,有人声", body)
